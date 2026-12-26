@@ -12,15 +12,15 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import ru.student35.sync.factory.PartTestFactory;
 import ru.student35.sync.model.Part;
 import ru.student35.sync.repository.PartRepository;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
-import java.math.BigDecimal;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.time.LocalDateTime;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -40,6 +40,7 @@ class ReportRouteTest {
     private static final Logger log = LoggerFactory.getLogger(ReportRouteTest.class);
 
     private static Process mockProcess;
+    private static boolean adviceApplied = false;
 
     @Autowired
     private CamelContext camelContext;
@@ -53,10 +54,8 @@ class ReportRouteTest {
     @Autowired
     private MongoTemplate mongoTemplate;
 
-    // ──────────────────────── Mock ────────────────────────
-
     @BeforeAll
-    @DisplayName("Запуск мок-сервера Report API")
+    @DisplayName("Запуск мок-сервера Report API и Аутентификации")
     static void startMock() throws Exception {
         ProcessBuilder pb = new ProcessBuilder("node", "src/test/resources/mocks/report-mock.js");
         pb.redirectErrorStream(true);
@@ -71,22 +70,24 @@ class ReportRouteTest {
     @AfterAll
     @DisplayName("Остановка мок-сервера Report API")
     static void stopMock() {
-        if (mockProcess != null) {
+        if (mockProcess != null && mockProcess.isAlive()) {
             mockProcess.destroyForcibly();
         }
     }
 
-    private static boolean adviceApplied = false;
-
     @BeforeEach
-    @DisplayName("Очистка БД, сидирование данных и подготовка роута")
+    @DisplayName("Изоляция таймеров и сидирование данных в MongoDB")
     void setUp() throws Exception {
         mongoTemplate.dropCollection(Part.class);
-        seedData();
+
+        partRepository.saveAll(List.of(
+                PartTestFactory.createActive("SPARE-TEST-1", "Active Brake Pad", "10.50", 5),
+                PartTestFactory.createDeleted("SPARE-DELETED", "Historic Deleted Part")
+        ));
 
         if (!adviceApplied) {
-            AdviceWith.adviceWith(camelContext, "reportSync", a ->
-                    a.replaceFromWith("direct:triggerReport")
+            AdviceWith.adviceWith(camelContext, "cmsSync", a ->
+                    a.replaceFromWith("direct:disabledTimerSync")
             );
             adviceApplied = true;
         }
@@ -100,76 +101,59 @@ class ReportRouteTest {
     @Test
     @Order(1)
     @DisplayName("Поток Б: CSV содержит заголовки и активные записи")
-    void reportRoute_shouldContainHeadersAndActiveParts() throws Exception {
-        producerTemplate.sendBody("direct:triggerReport", null);
+    void reportRoute_shouldAuthorizeAndUploadCsv() throws Exception {
+        producerTemplate.sendBody("direct:generateReport", null);
         Thread.sleep(500);
 
-        String response = httpGet();
+        String jsonResponse = fetchLastReportUpload();
 
-        assertThat(response)
+        assertThat(jsonResponse)
                 .as("Мок должен подтвердить получение CSV")
-                .contains("\"bodyLength\"");
+                .doesNotContain("\"status\":\"no uploads\"");
 
-        assertThat(response)
-                .as("CSV должен содержать заголовки через ;")
-                .contains("spareCode;spareName");
+        assertThat(jsonResponse)
+                .as("Запрос обязан содержать Bearer токен авторизации")
+                .contains("Bearer mock-jwt-token-grade-5");
 
-        assertThat(response)
-                .as("CSV должен содержать активную деталь из MongoDB")
-                .contains("SPARE-TEST-1");
+        assertThat(jsonResponse)
+                .as("По спецификации CSV обязан быть БЕЗ названий колонок в заголовке")
+                .doesNotContain("spareCode;spareName");
 
-        log.info("Report Mock ответил: {}", response.substring(0, Math.min(200, response.length())));
+        assertThat(jsonResponse)
+                .as("CSV должен содержать строку данных активной детали с разделителем ';'")
+                .contains("SPARE-TEST-1;Active Brake Pad;");
+
+        log.info("Отчёт без заголовков успешно сформирован");
     }
 
     @Test
     @Order(2)
     @DisplayName("Поток Б: CSV включает удалённые записи (историчность)")
-    void reportRoute_shouldIncludeDeletedParts() throws Exception {
-        producerTemplate.sendBody("direct:triggerReport", null);
+    void reportRoute_shouldIncludeSoftDeletedParts() throws Exception {
+        producerTemplate.sendBody("direct:generateReport", null);
         Thread.sleep(500);
 
-        String response = httpGet();
+        String jsonResponse = fetchLastReportUpload();
 
-        assertThat(response)
-                .as("CSV должен включать даже удалённые записи")
-                .contains("SPARE-DELETED");
+        assertThat(jsonResponse)
+                .as("В CSV обязательно должна присутствовать удалённая деталь SPARE-DELETED")
+                .contains("SPARE-DELETED;Historic Deleted Part;");
 
-        log.info("Удалённая запись SPARE-DELETED присутствует в отчёте");
+        log.info("Историческая запись успешно передана в отчет");
     }
 
-
-    private void seedData() {
-        Part active = new Part();
-        active.setSpareCode("SPARE-TEST-1");
-        active.setSpareName("Test Part");
-        active.setPrice(new BigDecimal("10.50"));
-        active.setQuantity(5);
-        active.setUpdatedAt("2025-09-28T12:35:25.238411853");
-        active.setDeleted(false);
-        active.setSyncedAt(LocalDateTime.now());
-        partRepository.save(active);
-
-        Part deleted = new Part();
-        deleted.setSpareCode("SPARE-DELETED");
-        deleted.setSpareName("Old Part");
-        deleted.setPrice(new BigDecimal("5"));
-        deleted.setQuantity(0);
-        deleted.setUpdatedAt("2024-09-28T12:35:25.238411853");
-        deleted.setDeleted(true);
-        deleted.setDeletedAt(LocalDateTime.now());
-        deleted.setSyncedAt(LocalDateTime.now());
-        partRepository.save(deleted);
-    }
-
-    private String httpGet() throws Exception {
+    private String fetchLastReportUpload() throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL("http://localhost:4501/report/last").openConnection();
         conn.setRequestMethod("GET");
+        conn.setConnectTimeout(3000);
+        conn.setReadTimeout(3000);
 
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(conn.getInputStream()))) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
             StringBuilder sb = new StringBuilder();
             String line;
-            while ((line = reader.readLine()) != null) sb.append(line);
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
+            }
             return sb.toString();
         }
     }

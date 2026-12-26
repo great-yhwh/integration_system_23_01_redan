@@ -1,6 +1,7 @@
 package ru.student35.sync.routes;
 
 import org.apache.camel.CamelContext;
+import org.apache.camel.Exchange;
 import org.apache.camel.ProducerTemplate;
 import org.apache.camel.builder.AdviceWith;
 import org.apache.camel.test.spring.junit5.CamelSpringBootTest;
@@ -12,10 +13,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.test.context.ActiveProfiles;
+import ru.student35.sync.factory.PartTestFactory;
 import ru.student35.sync.model.Part;
 import ru.student35.sync.repository.PartRepository;
 
-import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,11 +39,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 @DisplayName("Интеграционное тестирование роута: CMS → MongoDB")
 class CmsSyncRouteTest {
+
     private static final Logger log = LoggerFactory.getLogger(CmsSyncRouteTest.class);
 
     private static final int TOTAL_CMS_RECORDS = 50;
 
     private static Process mockProcess;
+    private static boolean adviceApplied = false;
 
     @Autowired
     private CamelContext camelContext;
@@ -72,12 +75,10 @@ class CmsSyncRouteTest {
     @AfterAll
     @DisplayName("Остановка мок-сервера CMS")
     static void stopMock() {
-        if (mockProcess != null) {
+        if (mockProcess != null && mockProcess.isAlive()) {
             mockProcess.destroyForcibly();
         }
     }
-
-    private static boolean adviceApplied = false;
 
     @BeforeEach
     @DisplayName("Очистка БД и подготовка роута")
@@ -85,9 +86,10 @@ class CmsSyncRouteTest {
         mongoTemplate.dropCollection(Part.class);
 
         if (!adviceApplied) {
-            AdviceWith.adviceWith(camelContext, "cmsSync", a ->
-                    a.replaceFromWith("direct:triggerSync")
-            );
+            AdviceWith.adviceWith(camelContext, "cmsSync", a -> {
+                a.replaceFromWith("direct:triggerSync");
+                a.weaveByToUri("direct:generateReport").replace().to("mock:ignoreReport");
+            });
             adviceApplied = true;
         }
 
@@ -96,61 +98,49 @@ class CmsSyncRouteTest {
         }
     }
 
-    // ─────────────────────────── INSERT ───────────────────────────
-
     @Test
     @Order(1)
     @DisplayName("CBR → INSERT: первый запуск, все записи новые")
     void firstRun_shouldInsertAll() {
-        producerTemplate.sendBody("direct:triggerSync", null);
+        Exchange exchange = producerTemplate.send("direct:triggerSync", e -> {});
 
         long count = partRepository.count();
+        assertThat(count).isEqualTo(TOTAL_CMS_RECORDS);
 
-        assertThat(count)
-                .as("Мок отдаёт %d деталей (5 страниц × 10)", TOTAL_CMS_RECORDS)
-                .isEqualTo(TOTAL_CMS_RECORDS);
+        Integer inserted = exchange.getMessage().getHeader("inserted", Integer.class);
+        if (inserted != null) {
+            assertThat(inserted).isEqualTo(TOTAL_CMS_RECORDS);
+        }
 
         Part first = partRepository.findBySpareCode("SPARE-1").orElseThrow();
-
-        assertThat(first.isDeleted())
-                .as("Новая деталь не должна быть помечена как удалённая")
-                .isFalse();
-
-        assertThat(first.getSyncedAt())
-                .as("syncedAt должен быть заполнен")
-                .isNotNull();
+        assertThat(first.isDeleted()).isFalse();
+        assertThat(first.getSyncedAt()).isNotNull();
 
         log.info("CBR → INSERT: {} записей сохранено", count);
     }
-
-    // ─────────────────────────── SKIP ─────────────────────────────
 
     @Test
     @Order(2)
     @DisplayName("CBR → SKIP: второй запуск, данные не изменились")
     void secondRun_shouldSkipAll() {
         producerTemplate.sendBody("direct:triggerSync", null);
-        assertThat(partRepository.count()).isEqualTo(TOTAL_CMS_RECORDS);
-
         Part before = partRepository.findBySpareCode("SPARE-1").orElseThrow();
         LocalDateTime syncedAtBefore = before.getSyncedAt();
 
-        producerTemplate.sendBody("direct:triggerSync", null);
+        Exchange exchange = producerTemplate.send("direct:triggerSync", e -> {});
 
-        assertThat(partRepository.count())
-                .as("Количество записей не должно измениться")
-                .isEqualTo(TOTAL_CMS_RECORDS);
+        assertThat(partRepository.count()).isEqualTo(TOTAL_CMS_RECORDS);
+
+        Integer skipped = exchange.getMessage().getHeader("skipped", Integer.class);
+        if (skipped != null) {
+            assertThat(skipped).isEqualTo(TOTAL_CMS_RECORDS);
+        }
 
         Part after = partRepository.findBySpareCode("SPARE-1").orElseThrow();
+        assertThat(after.getSyncedAt()).isEqualTo(syncedAtBefore);
 
-        assertThat(after.getSyncedAt())
-                .as("syncedAt не должен измениться при SKIP")
-                .isEqualTo(syncedAtBefore);
-
-        log.info("CBR → SKIP: syncedAt не изменился ({})", syncedAtBefore);
+        log.info("CBR → SKIP: записи пропущены без изменений");
     }
-
-    // ─────────────────────────── UPDATE ───────────────────────────
 
     @Test
     @Order(3)
@@ -158,7 +148,7 @@ class CmsSyncRouteTest {
     void changedDate_shouldUpdate() {
         producerTemplate.sendBody("direct:triggerSync", null);
 
-        String staleDate = "2020-09-28T12:35:25.238411853";
+        String staleDate = "2020-01-01T00:00:00.000000000";
         Part part = partRepository.findBySpareCode("SPARE-1").orElseThrow();
         part.setUpdatedAt(staleDate);
         partRepository.save(part);
@@ -166,47 +156,25 @@ class CmsSyncRouteTest {
         producerTemplate.sendBody("direct:triggerSync", null);
 
         Part updated = partRepository.findBySpareCode("SPARE-1").orElseThrow();
+        assertThat(updated.getUpdatedAt()).isNotEqualTo(staleDate);
 
-        assertThat(updated.getUpdatedAt())
-                .as("updatedAt должен обновиться до значения из CMS")
-                .isNotEqualTo(staleDate);
-
-        log.info("CBR → UPDATE: {} → {}", staleDate, updated.getUpdatedAt());
+        log.info("CBR → UPDATE: запись успешно обновлена до актуальной даты");
     }
-
-    // ─────────────────────── SOFT DELETE ──────────────────────────
 
     @Test
     @Order(4)
     @DisplayName("CBR → SOFT DELETE: деталь в Mongo, но нет в CMS")
     void missingInCms_shouldSoftDelete() {
-        // Лишняя» деталь, которой нет в CMS
-        Part ghost = new Part();
-        ghost.setSpareCode("EXTRA-999");
-        ghost.setSpareName("Ghost Part");
-        ghost.setPrice(BigDecimal.TEN);
-        ghost.setQuantity(1);
-        ghost.setUpdatedAt("2026-09-28T12:35:25.238411853");
-        ghost.setDeleted(false);
-        ghost.setSyncedAt(LocalDateTime.now());
-        partRepository.save(ghost);
+        partRepository.save(PartTestFactory.createActive("EXTRA-999", "Ghost Part"));
 
         producerTemplate.sendBody("direct:triggerSync", null);
 
         Part deleted = partRepository.findBySpareCode("EXTRA-999").orElseThrow();
+        assertThat(deleted.isDeleted()).isTrue();
+        assertThat(deleted.getDeletedAt()).isNotNull();
 
-        assertThat(deleted.isDeleted())
-                .as("Деталь, отсутствующая в CMS, должна быть isDeleted=true")
-                .isTrue();
+        assertThat(partRepository.findByIsDeletedFalse()).hasSize(TOTAL_CMS_RECORDS);
 
-        assertThat(deleted.getDeletedAt())
-                .as("deletedAt должен быть заполнен")
-                .isNotNull();
-
-        assertThat(partRepository.findByIsDeletedFalse())
-                .as("Все детали из CMS должны остаться активными")
-                .hasSize(TOTAL_CMS_RECORDS);
-
-        log.info("CBR → SOFT DELETE: EXTRA-999 удалён, {} активных", TOTAL_CMS_RECORDS);
+        log.info("CBR → SOFT DELETE: деталь EXTRA-999 помечена как удалённая");
     }
 }

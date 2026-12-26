@@ -4,16 +4,19 @@ spring:
       database: test_db
 
 cms:
+  base-url: http://localhost:4500/cms
+  username: admin
+  password: admin
   page-size: 10
 
 sync:
   interval: 999999999
 
 report:
-  api-url: http://localhost:4501/report
+  api-url: http://localhost:4501/report/csv
 
-report-sync:
-  interval: 999999999
+auth:
+  token-url: http://localhost:4501/auth/token
 
 logging:
   pattern:

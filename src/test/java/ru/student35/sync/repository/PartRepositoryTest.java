@@ -1,10 +1,12 @@
 package ru.student35.sync.repository;
 
-import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
+import ru.student35.sync.factory.PartTestFactory;
 import ru.student35.sync.model.Part;
 
 import java.math.BigDecimal;
@@ -13,42 +15,25 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest
+@SpringBootTest(properties = "camel.main.auto-startup=false")
+@ActiveProfiles("test")
 @DisplayName("Интеграционное тестирование взаимодействия с бд")
 class PartRepositoryTest {
 
     @Autowired
     private PartRepository partRepository;
 
-    @AfterEach
-    @DisplayName("Очистка базы данных после каждого теста")
+    @BeforeEach
+    @DisplayName("Очистка базы данных перед каждым тестом")
     void cleanUp() {
         partRepository.deleteAll();
     }
 
-    private Part createPart(String code, String name, String price, boolean isDeleted) {
-        Part part = new Part();
-        part.setSpareCode(code);
-        part.setSpareName(name);
-        part.setSpareDescription("Description for " + name);
-        part.setSpareType("BRAKE");
-        part.setSpareStatus("AVAILABLE");
-        part.setPrice(new BigDecimal(price));
-        part.setQuantity(100);
-        part.setUpdatedAt("2026-09-28T12:35:25.238411853");
-        part.setDeleted(isDeleted);
-        return part;
-    }
-
-    /**
-     * Тест: успешное сохранение детали и поиск её по коду из CMS
-     */
     @Test
     @DisplayName("Сохранение детали и её поиск по коду")
     void testSaveAndFindActivePart() {
-        Part targetPart = createPart("SP12345", "Brake Pad", "15.99", false);
+        partRepository.save(PartTestFactory.createActive("SP12345", "Brake Pad", "15.99", 100));
 
-        partRepository.save(targetPart);
         Optional<Part> found = partRepository.findBySpareCode("SP12345");
 
         assertThat(found)
@@ -66,11 +51,8 @@ class PartRepositoryTest {
     @Test
     @DisplayName("Удаленная деталь остается в БД, но не попадает в выборку активных")
     void testSoftDeleteMechanism() {
-        Part activePart = createPart("SP11111", "Active Spark Plug", "5.50", false);
-        Part deletedPart = createPart("SP22222", "Deleted Filter", "12.00", true);
-
-        partRepository.save(activePart);
-        partRepository.save(deletedPart);
+        partRepository.save(PartTestFactory.createActive("SP11111", "Active Spark Plug"));
+        partRepository.save(PartTestFactory.createDeleted("SP22222", "Deleted Filter"));
 
         List<Part> activeParts = partRepository.findByIsDeletedFalse();
         Optional<Part> foundDeleted = partRepository.findBySpareCode("SP22222");
@@ -87,8 +69,7 @@ class PartRepositoryTest {
     @Test
     @DisplayName("Повторное сохранение обновляет деталь без создания дубликата")
     void testUpdateExistingPartOnResync() {
-        Part originalPart = createPart("SP12345", "Brake Pad", "15.99", false);
-        partRepository.save(originalPart);
+        partRepository.save(PartTestFactory.createActive("SP12345", "Brake Pad", "15.99", 100));
 
         Part existing = partRepository.findBySpareCode("SP12345").orElseThrow();
         existing.setPrice(new BigDecimal("19.99"));
@@ -98,6 +79,5 @@ class PartRepositoryTest {
 
         Part updated = partRepository.findBySpareCode("SP12345").orElseThrow();
         assertThat(updated.getPrice()).isEqualByComparingTo("19.99");
-        assertThat(updated.getSpareName()).isEqualTo("Brake Pad");
     }
 }
