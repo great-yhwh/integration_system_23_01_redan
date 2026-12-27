@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import ru.student35.sync.exception.AuthIntegrationException;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -60,7 +61,7 @@ public class ReportAuthClient {
                     HttpResponse.BodyHandlers.ofString());
 
             if (response.statusCode() != 200) {
-                throw new RuntimeException("Auth вернул " + response.statusCode()
+                throw new AuthIntegrationException("Auth вернул " + response.statusCode()
                         + ": " + response.body());
             }
 
@@ -70,10 +71,10 @@ public class ReportAuthClient {
 
             log.info("Токен получен, действителен до {}", Instant.ofEpochSecond(validUntil));
 
-        } catch (RuntimeException e) {
+        } catch (AuthIntegrationException e) {
             throw e;
         } catch (Exception e) {
-            throw new RuntimeException("Не удалось получить токен", e);
+            throw new AuthIntegrationException("Не удалось получить токен", e);
         }
     }
 

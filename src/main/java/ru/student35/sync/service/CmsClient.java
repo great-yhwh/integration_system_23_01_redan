@@ -1,5 +1,6 @@
 package ru.student35.sync.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -7,7 +8,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import ru.student35.sync.config.CmsProperties;
 import ru.student35.sync.dto.cms.SpareDto;
+import ru.student35.sync.exception.CmsIntegrationException;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -40,7 +43,7 @@ public class CmsClient {
      * Загружает все детали из CMS, обходя все страницы пагинации.
      * Вызывается из роута через .bean()
      */
-    public List<SpareDto> fetchAllSpares() throws Exception {
+    public List<SpareDto> fetchAllSpares() throws CmsIntegrationException {
         List<SpareDto> all = new ArrayList<>();
         int page = 0;
 
@@ -58,7 +61,7 @@ public class CmsClient {
         return all;
     }
 
-    private List<SpareDto> fetchPage(int page) throws Exception {
+    private List<SpareDto> fetchPage(int page) throws CmsIntegrationException {
         String url = String.format("%s/spares?page=%d&size=%d",
                 properties.getBaseUrl(), page, properties.getPageSize());
 
@@ -71,12 +74,24 @@ public class CmsClient {
                 .GET()
                 .build();
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-
-        if (response.statusCode() != 200) {
-            throw new RuntimeException("CMS вернул " + response.statusCode());
+        HttpResponse<String> response;
+        try {
+            response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new CmsIntegrationException("Прервано ожидание ответа CMS (страница " + page + ")", e);
+        } catch (IOException e) {
+            throw new CmsIntegrationException("Сетевая ошибка при обращении к CMS (страница " + page + ")", e);
         }
 
-        return objectMapper.readValue(response.body(), new TypeReference<>() {});
+        if (response.statusCode() != 200) {
+            throw new CmsIntegrationException("CMS вернул " + response.statusCode());
+        }
+
+        try {
+            return objectMapper.readValue(response.body(), new TypeReference<>() {});
+        } catch (JsonProcessingException e) {
+            throw new CmsIntegrationException("Не удалось распарсить ответ CMS (страница " + page + ")", e);
+        }
     }
 }

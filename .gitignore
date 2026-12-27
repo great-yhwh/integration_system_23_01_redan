@@ -25,5 +25,5 @@ replay_pid*
 .env
 .idea
 target
-
+*.gz
 .DS_Store
